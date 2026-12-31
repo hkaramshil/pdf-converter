@@ -1,3 +1,4 @@
+import csv
 import io
 import os
 import subprocess
@@ -52,32 +53,51 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 ])
 
 # ---------------------------------------------------------
-# 1. PDF TO WORD (~5 MB)
+# 1. PDF TO WORD (~5 MB, Fixed XML & Safe Read)
 # ---------------------------------------------------------
 with tab1:
     st.subheader("Convert PDF to Word (.docx)")
     uploaded_pdf = st.file_uploader("Upload PDF (approx. 5 MB)", type=["pdf"], key="pdf2word")
+
     if uploaded_pdf and check_file_size(uploaded_pdf):
         if st.button("Convert to Word", key="btn_pdf2word"):
             with st.spinner("Converting PDF to Word..."):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    pdf_path = os.path.join(tmpdir, "input.pdf")
-                    docx_path = os.path.join(tmpdir, "output.docx")
-                    with open(pdf_path, "wb") as f:
-                        f.write(uploaded_pdf.read())
+                try:
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        pdf_path = os.path.join(tmpdir, "input.pdf")
+                        raw_docx_path = os.path.join(tmpdir, "raw_output.docx")
+                        clean_docx_path = os.path.join(tmpdir, "clean_output.docx")
 
-                    cv = Converter(pdf_path)
-                    cv.convert(docx_path)
-                    cv.close()
+                        with open(pdf_path, "wb") as f:
+                            f.write(uploaded_pdf.getvalue())
 
-                    with open(docx_path, "rb") as f:
-                        st.download_button(
-                            label="⬇️ Download Word File (.docx)",
-                            data=f.read(),
-                            file_name=f"{os.path.splitext(uploaded_pdf.name)[0]}.docx",
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                        )
-            st.success("Conversion complete!")
+                        cv = Converter(pdf_path)
+                        cv.convert(raw_docx_path, multi_processing=False)
+                        cv.close()
+
+                        # Re-save with python-docx to sanitize XML for Microsoft Word
+                        try:
+                            doc = Document(raw_docx_path)
+                            doc.save(clean_docx_path)
+                            final_path = clean_docx_path
+                        except Exception:
+                            final_path = raw_docx_path
+
+                        with open(final_path, "rb") as f:
+                            st.session_state["word_bytes"] = f.read()
+                            st.session_state["word_name"] = f"{os.path.splitext(uploaded_pdf.name)[0]}.docx"
+
+                    st.success("Conversion complete!")
+                except Exception as e:
+                    st.error(f"Conversion failed: {e}")
+
+    if "word_bytes" in st.session_state:
+        st.download_button(
+            label="⬇️ Download Word File (.docx)",
+            data=st.session_state["word_bytes"],
+            file_name=st.session_state["word_name"],
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
 
 # ---------------------------------------------------------
 # 2. PDF TO EXCEL (~5 MB)
@@ -90,15 +110,16 @@ with tab2:
     if uploaded_pdf_xl and check_file_size(uploaded_pdf_xl):
         if st.button("Convert to Excel", key="btn_pdf2xl"):
             with st.spinner("Extracting tables..."):
-                wb = Workbook()
-                ws = wb.active
-                ws.title = "Extracted Data"
-
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_pdf:
-                    tmp_pdf.write(uploaded_pdf_xl.read())
-                    tmp_pdf_path = tmp_pdf.name
-
+                tmp_pdf_path = None
                 try:
+                    wb = Workbook()
+                    ws = wb.active
+                    ws.title = "Extracted Data"
+
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_pdf:
+                        tmp_pdf.write(uploaded_pdf_xl.getvalue())
+                        tmp_pdf_path = tmp_pdf.name
+
                     if not use_ai_xl:
                         with pdfplumber.open(tmp_pdf_path) as pdf:
                             for page in pdf.pages:
@@ -114,28 +135,37 @@ with tab2:
                         uploaded_file = client.files.upload(file=tmp_pdf_path)
                         prompt = (
                             "Extract all tables and structured data from this PDF into pure CSV format. "
-                            "Use commas as delimiters and output ONLY raw CSV rows without markdown code blocks."
+                            "Use commas as delimiters, quote fields that contain commas, and output ONLY raw CSV rows "
+                            "without markdown code blocks."
                         )
                         response = client.models.generate_content(
                             model="gemini-2.5-flash",
                             contents=[uploaded_file, prompt]
                         )
-                        for line in response.text.strip().split("\n"):
-                            if line.strip():
-                                ws.append([item.strip() for item in line.split(",")])
+                        csv_text = response.text.strip().replace("```csv", "").replace("```", "").strip()
+                        reader = csv.reader(io.StringIO(csv_text))
+                        for row in reader:
+                            if any(cell.strip() for cell in row):
+                                ws.append([cell.strip() for cell in row])
 
                     out = io.BytesIO()
                     wb.save(out)
-                    st.download_button(
-                        label="⬇️ Download Excel File (.xlsx)",
-                        data=out.getvalue(),
-                        file_name=f"{os.path.splitext(uploaded_pdf_xl.name)[0]}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                    )
+                    st.session_state["excel_bytes"] = out.getvalue()
+                    st.session_state["excel_name"] = f"{os.path.splitext(uploaded_pdf_xl.name)[0]}.xlsx"
                     st.success("Excel file ready!")
+                except Exception as e:
+                    st.error(f"Excel conversion failed: {e}")
                 finally:
-                    if os.path.exists(tmp_pdf_path):
+                    if tmp_pdf_path and os.path.exists(tmp_pdf_path):
                         os.remove(tmp_pdf_path)
+
+    if "excel_bytes" in st.session_state:
+        st.download_button(
+            label="⬇️ Download Excel File (.xlsx)",
+            data=st.session_state["excel_bytes"],
+            file_name=st.session_state["excel_name"],
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
 
 # ---------------------------------------------------------
 # 3. PDF TO PPT (~5 MB, AI-Generated Slides)
@@ -143,16 +173,18 @@ with tab2:
 with tab3:
     st.subheader("Convert PDF to PowerPoint (.pptx)")
     uploaded_pdf_ppt = st.file_uploader("Upload PDF (approx. 5 MB)", type=["pdf"], key="pdf2ppt")
+
     if uploaded_pdf_ppt and check_file_size(uploaded_pdf_ppt):
         if st.button("Generate PowerPoint", key="btn_pdf2ppt"):
             client = get_gemini_client()
             if client:
                 with st.spinner("Analyzing PDF with Gemini and building slides..."):
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_pdf:
-                        tmp_pdf.write(uploaded_pdf_ppt.read())
-                        tmp_pdf_path = tmp_pdf.name
-
+                    tmp_pdf_path = None
                     try:
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_pdf:
+                            tmp_pdf.write(uploaded_pdf_ppt.getvalue())
+                            tmp_pdf_path = tmp_pdf.name
+
                         uploaded_file = client.files.upload(file=tmp_pdf_path)
                         prompt = (
                             "Create a slide-by-slide presentation outline from this PDF. "
@@ -187,16 +219,22 @@ with tab3:
 
                         out = io.BytesIO()
                         prs.save(out)
-                        st.download_button(
-                            label="⬇️ Download PowerPoint (.pptx)",
-                            data=out.getvalue(),
-                            file_name=f"{os.path.splitext(uploaded_pdf_ppt.name)[0]}.pptx",
-                            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                        )
+                        st.session_state["ppt_bytes"] = out.getvalue()
+                        st.session_state["ppt_name"] = f"{os.path.splitext(uploaded_pdf_ppt.name)[0]}.pptx"
                         st.success("Presentation generated!")
+                    except Exception as e:
+                        st.error(f"PPT generation failed: {e}")
                     finally:
-                        if os.path.exists(tmp_pdf_path):
+                        if tmp_pdf_path and os.path.exists(tmp_pdf_path):
                             os.remove(tmp_pdf_path)
+
+    if "ppt_bytes" in st.session_state:
+        st.download_button(
+            label="⬇️ Download PowerPoint (.pptx)",
+            data=st.session_state["ppt_bytes"],
+            file_name=st.session_state["ppt_name"],
+            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )
 
 # ---------------------------------------------------------
 # 4. WORD TO PDF (ENFORCED A4 SIZE: 210mm x 297mm)
@@ -204,38 +242,46 @@ with tab3:
 with tab4:
     st.subheader("Word (.docx) to PDF (A4 Size)")
     uploaded_docx = st.file_uploader("Upload Word Document", type=["docx"], key="word2pdf")
+
     if uploaded_docx and check_file_size(uploaded_docx):
         if st.button("Convert to A4 PDF", key="btn_word2pdf"):
             with st.spinner("Setting A4 dimensions and converting to PDF..."):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    in_path = os.path.join(tmpdir, "input.docx")
-                    a4_path = os.path.join(tmpdir, "input_a4.docx")
-                    with open(in_path, "wb") as f:
-                        f.write(uploaded_docx.read())
+                try:
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        in_path = os.path.join(tmpdir, "input.docx")
+                        a4_path = os.path.join(tmpdir, "input_a4.docx")
+                        with open(in_path, "wb") as f:
+                            f.write(uploaded_docx.getvalue())
 
-                    # Enforce A4 size (210mm × 297mm)
-                    doc = Document(in_path)
-                    for section in doc.sections:
-                        section.page_height = Mm(297)
-                        section.page_width = Mm(210)
-                    doc.save(a4_path)
+                        # Enforce A4 size (210mm × 297mm)
+                        doc = Document(in_path)
+                        for section in doc.sections:
+                            section.page_height = Mm(297)
+                            section.page_width = Mm(210)
+                        doc.save(a4_path)
 
-                    subprocess.run(
-                        ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", tmpdir, a4_path],
-                        capture_output=True, text=True
-                    )
-                    pdf_out = os.path.join(tmpdir, "input_a4.pdf")
-                    if os.path.exists(pdf_out):
-                        with open(pdf_out, "rb") as f:
-                            st.download_button(
-                                label="⬇️ Download A4 PDF",
-                                data=f.read(),
-                                file_name=f"{os.path.splitext(uploaded_docx.name)[0]}_A4.pdf",
-                                mime="application/pdf"
-                            )
-                        st.success("A4 PDF created!")
-                    else:
-                        st.error("LibreOffice is required on the server to convert Word to PDF.")
+                        subprocess.run(
+                            ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", tmpdir, a4_path],
+                            capture_output=True, text=True
+                        )
+                        pdf_out = os.path.join(tmpdir, "input_a4.pdf")
+                        if os.path.exists(pdf_out):
+                            with open(pdf_out, "rb") as f:
+                                st.session_state["a4_pdf_bytes"] = f.read()
+                                st.session_state["a4_pdf_name"] = f"{os.path.splitext(uploaded_docx.name)[0]}_A4.pdf"
+                            st.success("A4 PDF created!")
+                        else:
+                            st.error("LibreOffice is required on the server to convert Word to PDF.")
+                except Exception as e:
+                    st.error(f"Word to PDF failed: {e}")
+
+    if "a4_pdf_bytes" in st.session_state:
+        st.download_button(
+            label="⬇️ Download A4 PDF",
+            data=st.session_state["a4_pdf_bytes"],
+            file_name=st.session_state["a4_pdf_name"],
+            mime="application/pdf"
+        )
 
 # ---------------------------------------------------------
 # 5. PAGE-BY-PAGE PDF BUNDLER
@@ -248,7 +294,7 @@ with tab5:
     if bundle_files:
         selected_pages = []
         for idx, file in enumerate(bundle_files):
-            reader = PdfReader(file)
+            reader = PdfReader(io.BytesIO(file.getvalue()))
             st.markdown(f"**{file.name}** — {len(reader.pages)} pages")
             pages_to_include = st.multiselect(
                 f"Select pages from {file.name} (in order):",
@@ -260,16 +306,22 @@ with tab5:
                 selected_pages.append((reader, p_num - 1))
 
         if selected_pages and st.button("Create PDF Bundle", key="btn_bundle"):
-            writer = PdfWriter()
-            for reader, p_idx in selected_pages:
-                writer.add_page(reader.pages[p_idx])
+            try:
+                writer = PdfWriter()
+                for reader, p_idx in selected_pages:
+                    writer.add_page(reader.pages[p_idx])
 
-            out = io.BytesIO()
-            writer.write(out)
-            st.download_button(
-                label="⬇️ Download Bundled PDF",
-                data=out.getvalue(),
-                file_name="bundled_document.pdf",
-                mime="application/pdf"
-            )
-            st.success(f"Bundled {len(selected_pages)} pages successfully!")
+                out = io.BytesIO()
+                writer.write(out)
+                st.session_state["bundle_bytes"] = out.getvalue()
+                st.success(f"Bundled {len(selected_pages)} pages successfully!")
+            except Exception as e:
+                st.error(f"Bundling failed: {e}")
+
+    if "bundle_bytes" in st.session_state:
+        st.download_button(
+            label="⬇️ Download Bundled PDF",
+            data=st.session_state["bundle_bytes"],
+            file_name="bundled_document.pdf",
+            mime="application/pdf"
+        )
