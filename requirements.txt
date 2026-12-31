@@ -1,0 +1,10 @@
+streamlit
+google-genai
+pdf2docx
+pdfplumber
+openpyxl
+python-pptx
+pypdf
+pillow
+python-docx
+reportlab
