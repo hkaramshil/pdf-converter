@@ -53,11 +53,21 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs([
 ])
 
 # ---------------------------------------------------------
-# 1. PDF TO WORD (~5 MB, Fixed XML & Safe Read)
+# 1. PDF TO WORD (3 Reliable Modes — No XML Corruption)
 # ---------------------------------------------------------
 with tab1:
     st.subheader("Convert PDF to Word (.docx)")
     uploaded_pdf = st.file_uploader("Upload PDF (approx. 5 MB)", type=["pdf"], key="pdf2word")
+    
+    conv_mode = st.radio(
+        "Conversion Method:",
+        [
+            "Clean Text & Tables (Recommended - Always Opens in Word)",
+            "Gemini AI (Best for Scanned / Hindi / Complex PDFs)",
+            "Layout Mode (pdf2docx - May fail on some PDFs)"
+        ],
+        key="word_conv_mode"
+    )
 
     if uploaded_pdf and check_file_size(uploaded_pdf):
         if st.button("Convert to Word", key="btn_pdf2word"):
@@ -65,25 +75,60 @@ with tab1:
                 try:
                     with tempfile.TemporaryDirectory() as tmpdir:
                         pdf_path = os.path.join(tmpdir, "input.pdf")
-                        raw_docx_path = os.path.join(tmpdir, "raw_output.docx")
-                        clean_docx_path = os.path.join(tmpdir, "clean_output.docx")
+                        out_docx_path = os.path.join(tmpdir, "output.docx")
 
                         with open(pdf_path, "wb") as f:
                             f.write(uploaded_pdf.getvalue())
 
-                        cv = Converter(pdf_path)
-                        cv.convert(raw_docx_path, multi_processing=False)
-                        cv.close()
+                        # --- Method 1: Clean Text & Tables (pdfplumber + python-docx) ---
+                        if conv_mode.startswith("Clean Text"):
+                            doc = Document()
+                            with pdfplumber.open(pdf_path) as pdf:
+                                for i, page in enumerate(pdf.pages):
+                                    if i > 0:
+                                        doc.add_page_break()
+                                    text = page.extract_text()
+                                    if text:
+                                        for line in text.split("\n"):
+                                            doc.add_paragraph(line)
+                                    tables = page.extract_tables()
+                                    for table_data in tables:
+                                        if table_data and len(table_data) > 0:
+                                            cols = max(len(r) for r in table_data)
+                                            table = doc.add_table(rows=len(table_data), cols=cols)
+                                            table.style = "Table Grid"
+                                            for r_idx, row in enumerate(table_data):
+                                                for c_idx, cell in enumerate(row):
+                                                    if c_idx < cols:
+                                                        table.cell(r_idx, c_idx).text = str(cell or "")
+                            doc.save(out_docx_path)
 
-                        # Re-save with python-docx to sanitize XML for Microsoft Word
-                        try:
-                            doc = Document(raw_docx_path)
-                            doc.save(clean_docx_path)
-                            final_path = clean_docx_path
-                        except Exception:
-                            final_path = raw_docx_path
+                        # --- Method 2: Gemini AI ---
+                        elif conv_mode.startswith("Gemini AI"):
+                            client = get_gemini_client()
+                            if not client:
+                                st.stop()
+                            uploaded_file = client.files.upload(file=pdf_path)
+                            prompt = (
+                                "Extract all text from this PDF accurately, preserving headings, "
+                                "paragraphs, and line breaks. Output plain clean text only."
+                            )
+                            response = client.models.generate_content(
+                                model="gemini-2.5-flash",
+                                contents=[uploaded_file, prompt]
+                            )
+                            doc = Document()
+                            for line in response.text.split("\n"):
+                                doc.add_paragraph(line)
+                            doc.save(out_docx_path)
 
-                        with open(final_path, "rb") as f:
+                        # --- Method 3: pdf2docx ---
+                        else:
+                            cv = Converter(pdf_path)
+                            cv.convert(out_docx_path, multi_processing=False)
+                            cv.close()
+
+                        with open(out_docx_path, "rb") as f:
                             st.session_state["word_bytes"] = f.read()
                             st.session_state["word_name"] = f"{os.path.splitext(uploaded_pdf.name)[0]}.docx"
 
@@ -98,7 +143,6 @@ with tab1:
             file_name=st.session_state["word_name"],
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         )
-
 # ---------------------------------------------------------
 # 2. PDF TO EXCEL (~5 MB)
 # ---------------------------------------------------------
